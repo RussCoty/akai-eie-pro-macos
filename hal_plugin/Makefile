@@ -20,13 +20,20 @@ LDFLAGS := -bundle -arch $(ARCH) -isysroot $(SDKROOT) \
 	-Wl,-exported_symbol,_AkaiEieProFactory \
 	-framework CoreAudio -framework CoreFoundation -framework IOKit
 
-.PHONY: all bundle sign clean
+.PHONY: all bundle midi sign clean
 
-all: bundle
+all: bundle midi
 
 bundle: $(EXECUTABLE) $(CONTENTS_DIR)/Info.plist
 
-$(EXECUTABLE): $(SRC) | $(MACOS_DIR)
+midi: build/AkaiEieMidiBridge
+
+build/AkaiEieMidiBridge: AkaiEieMidiBridge.cpp AkaiEieMidi.hpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) -Wno-deprecated-declarations $< \
+		-framework CoreAudio -framework CoreFoundation -framework CoreMIDI -o $@
+
+$(EXECUTABLE): $(SRC) AkaiEieMidi.hpp AkaiEieUsbTransport.hpp | $(MACOS_DIR)
 	$(CXX) $(CXXFLAGS) $(SRC) $(LDFLAGS) -o $@
 
 $(CONTENTS_DIR)/Info.plist: Info.plist | $(CONTENTS_DIR)
@@ -38,7 +45,10 @@ $(MACOS_DIR):
 $(CONTENTS_DIR):
 	mkdir -p $@
 
-sign: bundle
+sign: all
+	codesign --force --sign - --timestamp=none build/AkaiEieMidiBridge
+	mkdir -p $(CONTENTS_DIR)/Helpers
+	cp build/AkaiEieMidiBridge $(CONTENTS_DIR)/Helpers/
 	codesign --force --sign - --timestamp=none $(BUNDLE_DIR)
 
 clean:

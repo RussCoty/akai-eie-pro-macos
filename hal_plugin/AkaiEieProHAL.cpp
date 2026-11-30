@@ -18,10 +18,19 @@
 #include <mutex>
 
 #include "AkaiEieUsbTransport.hpp"
+#include "AkaiEieMidi.hpp"
 #include "../protocol/akai_eie_protocol.hpp"
 
 namespace
 {
+	using akai_eie_midi::kInputProperty;
+	using akai_eie_midi::kOutputProperty;
+	constexpr AudioServerPlugInCustomPropertyInfo kMidiProperties[] = {
+		{kInputProperty, kAudioServerPlugInCustomPropertyDataTypeCFPropertyList,
+		 kAudioServerPlugInCustomPropertyDataTypeNone},
+		{kOutputProperty, kAudioServerPlugInCustomPropertyDataTypeCFPropertyList,
+		 kAudioServerPlugInCustomPropertyDataTypeNone},
+	};
 
 	constexpr AudioObjectID kDeviceObjectId = 2;
 	constexpr AudioObjectID kOutputStreamObjectId = 3;
@@ -835,6 +844,10 @@ namespace
 
 		switch (address->mSelector)
 		{
+		case kAudioObjectPropertyCustomPropertyInfoList:
+		case kInputProperty:
+		case kOutputProperty:
+			return IsGlobalScope(address);
 		case kAudioDevicePropertyPlugIn:
 		case kAudioDevicePropertyDeviceUID:
 		case kAudioDevicePropertyModelUID:
@@ -939,6 +952,11 @@ namespace
 		{
 			switch (address->mSelector)
 			{
+			case kAudioObjectPropertyCustomPropertyInfoList:
+				return sizeof(kMidiProperties);
+			case kInputProperty:
+			case kOutputProperty:
+				return sizeof(CFPropertyListRef);
 			case kAudioDevicePropertyDeviceUID:
 			case kAudioDevicePropertyModelUID:
 			case kAudioObjectPropertyElementName:
@@ -1136,7 +1154,8 @@ namespace
 
 		*outIsSettable =
 			(objectId == kDeviceObjectId &&
-			 (address->mSelector == kAudioDevicePropertyNominalSampleRate ||
+			 (address->mSelector == kOutputProperty ||
+			  address->mSelector == kAudioDevicePropertyNominalSampleRate ||
 			  address->mSelector == kAudioDevicePropertyBufferFrameSize)) ||
 			((objectId == kOutputStreamObjectId ||
 			  objectId == kInputStreamObjectId) &&
@@ -1271,6 +1290,31 @@ namespace
 		{
 			switch (address->mSelector)
 			{
+			case kAudioObjectPropertyCustomPropertyInfoList:
+				if (outData == nullptr || outDataSize == nullptr ||
+					inDataSize < sizeof(kMidiProperties))
+					return kAudioHardwareBadPropertySizeError;
+				std::memcpy(outData, kMidiProperties, sizeof(kMidiProperties));
+				*outDataSize = sizeof(kMidiProperties);
+				return kAudioHardwareNoError;
+			case kInputProperty:
+			case kOutputProperty:
+			{
+				if (outData == nullptr || outDataSize == nullptr ||
+					inDataSize < sizeof(CFPropertyListRef))
+					return kAudioHardwareBadPropertySizeError;
+				if (!gUsbTransport.HasMidi())
+					return kAudioHardwareNotReadyError;
+
+				std::array<std::uint8_t, akai_eie_midi::kBatchSize> bytes;
+				const auto count = address->mSelector == kInputProperty
+					? gUsbTransport.DequeueMidi(bytes.data(), bytes.size()) : 0;
+				CFDataRef data = CFDataCreate(kCFAllocatorDefault, bytes.data(), count);
+				if (data == nullptr)
+					return kAudioHardwareUnspecifiedError;
+				return CopyScalar<CFPropertyListRef>(data, inDataSize,
+													 outDataSize, outData);
+			}
 			case kAudioDevicePropertyPlugIn:
 				return CopyScalar<AudioObjectID>(kAudioObjectPlugInObject,
 												 inDataSize, outDataSize, outData);
@@ -1455,6 +1499,20 @@ namespace
 		{
 			switch (address->mSelector)
 			{
+			case kOutputProperty:
+			{
+				if (inDataSize != sizeof(CFPropertyListRef))
+					return kAudioHardwareBadPropertySizeError;
+				const auto value = *static_cast<const CFPropertyListRef *>(inData);
+				if (value == nullptr || CFGetTypeID(value) != CFDataGetTypeID())
+					return kAudioHardwareIllegalOperationError;
+				const auto data = static_cast<CFDataRef>(value);
+				const auto count = CFDataGetLength(data);
+				if (count > static_cast<CFIndex>(akai_eie_midi::kBatchSize))
+					return kAudioHardwareBadPropertySizeError;
+				return gUsbTransport.EnqueueMidi(CFDataGetBytePtr(data), count)
+					? kAudioHardwareNoError : kAudioHardwareNotReadyError;
+			}
 			case kAudioDevicePropertyNominalSampleRate:
 			{
 				if (inDataSize < sizeof(Float64))

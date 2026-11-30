@@ -30,9 +30,16 @@ namespace akai_eie_hal
 		void EnqueueOutput(const Float32 *interleaved, std::uint32_t frameCount) noexcept;
 		std::uint32_t DequeueInput(Float32 *interleaved, std::uint32_t frameCount) noexcept;
 
+		bool HasMidi() const noexcept;
+		bool EnqueueMidi(const std::uint8_t *bytes, std::size_t count) noexcept;
+		std::size_t DequeueMidi(std::uint8_t *bytes, std::size_t capacity) noexcept;
+
 		bool IsStarted() const noexcept { return started_.load(); }
 
 	private:
+		void ServiceMidi() noexcept;
+		static void MidiInputComplete(void *refcon, IOReturn result, void *arg0) noexcept;
+		static void MidiOutputComplete(void *refcon, IOReturn result, void *arg0) noexcept;
 		void WorkerMain() noexcept;
 		bool OpenUsb() noexcept;
 		void CloseUsb() noexcept;

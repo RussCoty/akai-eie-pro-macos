@@ -1,4 +1,5 @@
 #include "AkaiEieUsbTransport.hpp"
+#include "AkaiEieMidi.hpp"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOCFPlugIn.h>
@@ -371,6 +372,17 @@ namespace akai_eie_hal
 		UInt8 playPipe = 0;
 		UInt8 syncPipe = 0;
 		UInt8 capturePipe = 0;
+		UInt8 midiInputPipe = 0;
+		UInt8 midiOutputPipe = 0;
+		std::array<std::uint8_t, 512> midiInputBuffer{};
+		std::array<std::uint8_t, akai_eie_midi::kFrameBytes> midiOutputBuffer{};
+		bool midiInputSubmitted = false;
+		bool midiOutputSubmitted = false;
+		std::chrono::steady_clock::time_point midiRetryAfter{};
+		std::atomic<bool> midiReady{false};
+		std::mutex midiMutex;
+		akai_eie_midi::ByteQueue midiInput;
+		akai_eie_midi::ByteQueue midiOutput;
 		UInt16 playMaxPacketSize = 0;
 		UInt16 syncMaxPacketSize = 0;
 		UInt16 captureMaxPacketSize = 0;
@@ -638,6 +650,10 @@ namespace akai_eie_hal
 		{
 			if (impl_->playInterface != nullptr && impl_->playPipe != 0)
 				(*impl_->playInterface)->AbortPipe(impl_->playInterface, impl_->playPipe);
+			if (impl_->midiInputSubmitted)
+				(*impl_->playInterface)->AbortPipe(impl_->playInterface, impl_->midiInputPipe);
+			if (impl_->midiOutputSubmitted)
+				(*impl_->playInterface)->AbortPipe(impl_->playInterface, impl_->midiOutputPipe);
 			if (impl_->syncInterface != nullptr && impl_->syncPipe != 0)
 				(*impl_->syncInterface)->AbortPipe(impl_->syncInterface, impl_->syncPipe);
 			if (impl_->dataInterface != nullptr && impl_->capturePipe != 0)
@@ -651,6 +667,8 @@ namespace akai_eie_hal
 				transfer.submitted = false;
 			for (auto &transfer : impl_->captureTransfers)
 				transfer.submitted = false;
+			impl_->midiInputSubmitted = false;
+			impl_->midiOutputSubmitted = false;
 			inFlightTransfers_.store(0);
 		};
 		auto drainInFlightTransfers = [this, &clearSubmittedTransfers]() noexcept
@@ -728,14 +746,17 @@ namespace akai_eie_hal
 				continue;
 			}
 
+			impl_->midiReady.store(impl_->midiInputPipe != 0 && impl_->midiOutputPipe != 0);
 			started_.store(true);
 			publishStartResult(true);
 			while (!stopRequested_.load() && !restartRequested_.load())
 			{
+				ServiceMidi();
 				CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.002, true);
 			}
 
 			started_.store(false);
+			impl_->midiReady.store(false);
 			abortActivePipes();
 			const bool drained = drainInFlightTransfers();
 			CloseUsb();
@@ -952,6 +973,12 @@ namespace akai_eie_hal
 				 akai_eie::kKnownCaptureEndpointAddress & 0x0f, false,
 				 &impl_->capturePipe, &impl_->captureMaxPacketSize);
 
+		UInt16 midiMaxPacket = 0;
+		findPipe(impl_->playInterface, kUSBIn, kUSBBulk, true, 3, false,
+				 &impl_->midiInputPipe, &midiMaxPacket);
+		findPipe(impl_->playInterface, kUSBOut, kUSBBulk, true, 4, false,
+				 &impl_->midiOutputPipe, &midiMaxPacket);
+
 		const std::uint32_t sampleRateHz = SampleRateHz();
 		akai_eie::ControlTransfer transfers[akai_eie::kResetControlTransferCount]{};
 		const std::size_t transferCount = akai_eie::BuildResetControlTransfers(
@@ -1074,6 +1101,14 @@ namespace akai_eie_hal
 		impl_->playPipe = 0;
 		impl_->syncPipe = 0;
 		impl_->capturePipe = 0;
+		impl_->midiInputPipe = 0;
+		impl_->midiOutputPipe = 0;
+		impl_->midiRetryAfter = {};
+		{
+			std::lock_guard<std::mutex> lock(impl_->midiMutex);
+			impl_->midiInput.Clear();
+			impl_->midiOutput.Clear();
+		}
 		impl_->playMaxPacketSize = 0;
 		impl_->syncMaxPacketSize = 0;
 		impl_->captureMaxPacketSize = 0;
@@ -1081,6 +1116,115 @@ namespace akai_eie_hal
 		impl_->syncNextFrameStart = 0;
 		impl_->syncFeedbackFrames.store(0, std::memory_order_release);
 		impl_->playbackTiming = {};
+	}
+
+	bool AkaiEieUsbTransport::HasMidi() const noexcept
+	{
+		return impl_->midiReady.load();
+	}
+
+	bool AkaiEieUsbTransport::EnqueueMidi(const std::uint8_t *bytes,
+										 std::size_t count) noexcept
+	{
+		std::lock_guard<std::mutex> lock(impl_->midiMutex);
+		return HasMidi() && impl_->midiOutput.Push(bytes, count);
+	}
+
+	std::size_t AkaiEieUsbTransport::DequeueMidi(std::uint8_t *bytes,
+												std::size_t capacity) noexcept
+	{
+		std::lock_guard<std::mutex> lock(impl_->midiMutex);
+		const auto count = impl_->midiInput.Peek(bytes, capacity);
+		impl_->midiInput.Consume(count);
+		return count;
+	}
+
+	void AkaiEieUsbTransport::ServiceMidi() noexcept
+	{
+		if (!HasMidi() || std::chrono::steady_clock::now() < impl_->midiRetryAfter)
+			return;
+
+		auto **usb = impl_->playInterface;
+		if (!impl_->midiInputSubmitted)
+		{
+			const auto result = (*usb)->ReadPipeAsync(
+				usb, impl_->midiInputPipe, impl_->midiInputBuffer.data(),
+				static_cast<UInt32>(impl_->midiInputBuffer.size()),
+				&MidiInputComplete, this);
+			if (result == kIOReturnSuccess)
+			{
+				impl_->midiInputSubmitted = true;
+				inFlightTransfers_.fetch_add(1);
+			}
+			else
+				impl_->midiRetryAfter = std::chrono::steady_clock::now() +
+										std::chrono::milliseconds(100);
+		}
+
+		if (impl_->midiOutputSubmitted)
+			return;
+		std::lock_guard<std::mutex> lock(impl_->midiMutex);
+		auto &frame = impl_->midiOutputBuffer;
+		const auto count = impl_->midiOutput.Peek(frame.data(),
+												 akai_eie_midi::kOutputBytesPerFrame);
+		if (count == 0)
+			return;
+
+		akai_eie_midi::PadOutput(frame, count);
+		const auto result = (*usb)->WritePipeAsyncTO(
+			usb, impl_->midiOutputPipe, frame.data(),
+			static_cast<UInt32>(frame.size()), 500, 1000, &MidiOutputComplete, this);
+		if (result == kIOReturnSuccess)
+		{
+			impl_->midiOutput.Consume(count);
+			impl_->midiOutputSubmitted = true;
+			inFlightTransfers_.fetch_add(1);
+		}
+		else
+			impl_->midiRetryAfter = std::chrono::steady_clock::now() +
+									std::chrono::milliseconds(100);
+	}
+
+	void AkaiEieUsbTransport::MidiInputComplete(void *refcon, IOReturn result,
+												void *arg0) noexcept
+	{
+		auto &self = *static_cast<AkaiEieUsbTransport *>(refcon);
+		auto &state = *self.impl_;
+		state.midiInputSubmitted = false;
+		self.inFlightTransfers_.fetch_sub(1);
+		if (!self.HasMidi())
+			return;
+		if (result != kIOReturnSuccess)
+		{
+			state.midiRetryAfter = std::chrono::steady_clock::now() +
+								   std::chrono::milliseconds(100);
+			return;
+		}
+
+		const auto size = reinterpret_cast<std::uintptr_t>(arg0);
+		if (size > state.midiInputBuffer.size())
+			return;
+		std::array<std::uint8_t, 512> bytes;
+		const auto count = akai_eie_midi::DecodeInput(
+			state.midiInputBuffer.data(), size, bytes.data());
+		std::lock_guard<std::mutex> lock(state.midiMutex);
+		if (!state.midiInput.Push(bytes.data(), count))
+			os_log_error(OS_LOG_DEFAULT, "AKAI EIE Pro USB: MIDI input queue full");
+	}
+
+	void AkaiEieUsbTransport::MidiOutputComplete(void *refcon, IOReturn result,
+												 void *) noexcept
+	{
+		auto &self = *static_cast<AkaiEieUsbTransport *>(refcon);
+		self.impl_->midiOutputSubmitted = false;
+		self.inFlightTransfers_.fetch_sub(1);
+		if (self.HasMidi() && result != kIOReturnSuccess)
+		{
+			os_log_error(OS_LOG_DEFAULT, "AKAI EIE Pro USB: MIDI write failed (%{public}#x)",
+						 result);
+			self.impl_->midiRetryAfter = std::chrono::steady_clock::now() +
+										std::chrono::milliseconds(100);
+		}
 	}
 
 	bool AkaiEieUsbTransport::StartSyncTransfers() noexcept
